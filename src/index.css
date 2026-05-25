@@ -1,0 +1,10 @@
+@import "tailwindcss";
+/* 
+@tailwind base;
+@tailwind components;
+@tailwind utilities; 
+*/
+
+body {
+  @apply bg-gray-900 text-white min-h-screen;
+}
