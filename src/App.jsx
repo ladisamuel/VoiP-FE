@@ -4,7 +4,7 @@ import Dialer from './components/Dialer';
 import IncomingCallPopup from './components/IncomingCallPopup';
 import SMSInbox from './components/SMSInbox';
 import CallLogs from './components/CallLogs';
-import { Phone, MessageSquare, History, Mic } from 'lucide-react';
+import { Phone, MessageSquare, History, RotateCcw } from 'lucide-react';
 
 const API_BASE = import.meta.env.VITE_API_URL || '';
 
@@ -25,7 +25,6 @@ console.log('[VOIP] WebSocket URL:', WS_URL);
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('dialer');
-  const [initialized, setInitialized] = useState(false);
   const [device, setDevice] = useState(null);
   const [connection, setConnection] = useState(null);
   const [callState, setCallState] = useState('IDLE');
@@ -38,10 +37,14 @@ export default function App() {
   const ws = useRef(null);
   const pingInterval = useRef(null);
   const silenceMonitor = useRef(null);
+  const deviceRef = useRef(null);
+  const outboundTimeout = useRef(null);
 
   useEffect(() => {
     fetchLogs();
     fetchMessages();
+    // Reset any stuck state on page load
+    resetServerState();
   }, []);
 
   const fetchLogs = async () => {
@@ -63,6 +66,15 @@ export default function App() {
       setMessages(data);
     } catch (e) {
       console.error('[VOIP] Failed to fetch SMS:', e);
+    }
+  };
+
+  const resetServerState = async () => {
+    try {
+      await fetch(`${API_BASE}/api/call/reset/`, { method: 'POST' });
+      console.log('[VOIP] Server state reset');
+    } catch (e) {
+      console.error('[VOIP] Reset failed:', e);
     }
   };
 
@@ -131,6 +143,10 @@ export default function App() {
         setPendingIncomingBridge(false);
         setCallState('IDLE');
         stopSilenceMonitor();
+        if (outboundTimeout.current) {
+          clearTimeout(outboundTimeout.current);
+          outboundTimeout.current = null;
+        }
         fetchLogs();
         break;
       case 'sms_received':
@@ -140,6 +156,10 @@ export default function App() {
         if (!payload.approved) {
           setPendingOutbound(false);
           setCallState('IDLE');
+          if (outboundTimeout.current) {
+            clearTimeout(outboundTimeout.current);
+            outboundTimeout.current = null;
+          }
           alert(`Call rejected: ${payload.error}`);
         }
         break;
@@ -148,39 +168,46 @@ export default function App() {
     }
   };
 
-  // Initialize Twilio Device on user gesture
-  const initializeDevice = async () => {
-    try {
-      await navigator.mediaDevices.getUserMedia({ audio: true });
-      
-      const res = await fetch(`${API_BASE}/api/token/`);
-      if (!res.ok) throw new Error(`Token fetch failed: ${res.status}`);
-      const data = await res.json();
-      
-      const newDevice = new Device(data.token, {
-        debug: true,
-        edge: 'ashburn',
-      });
-      
-      newDevice.on('registered', () => {
-        console.log('[VOIP] Twilio device registered');
-      });
-      
-      newDevice.on('incoming', (call) => {
-        handleIncomingConnection(call);
-      });
-      
-      await newDevice.register();
-      setDevice(newDevice);
-      setInitialized(true);
-      console.log('[VOIP] Device initialized after user gesture');
-    } catch (e) {
-      console.error('[VOIP] Device setup failed:', e);
-      alert('Microphone access is required for calls. Please allow permission and try again.');
-    }
+  const ensureDevice = async () => {
+    if (deviceRef.current) return deviceRef.current;
+    
+    await navigator.mediaDevices.getUserMedia({ audio: true });
+    
+    const res = await fetch(`${API_BASE}/api/token/`);
+    if (!res.ok) throw new Error(`Token fetch failed: ${res.status}`);
+    const data = await res.json();
+    
+    console.log('[VOIP] Token received:', data.token?.substring(0, 20) + '...');
+    
+    const newDevice = new Device(data.token, {
+      logLevel: 1,
+      edge: 'roaming',
+    });
+    
+    newDevice.on('registered', () => {
+      console.log('[VOIP] Twilio device registered');
+    });
+    
+    newDevice.on('error', (error) => {
+      console.error('[VOIP] Device error:', error.code, error.message);
+    });
+    
+    newDevice.on('incoming', (call) => {
+      console.log('[VOIP] Twilio incoming call received');
+      handleIncomingConnection(call);
+    });
+    
+    await newDevice.register();
+    deviceRef.current = newDevice;
+    setDevice(newDevice);
+    
+    await new Promise(r => setTimeout(r, 1500));
+    
+    return newDevice;
   };
 
   const handleIncomingConnection = (call) => {
+    console.log('[VOIP] Handling incoming connection, pendingOutbound:', pendingOutbound, 'pendingIncomingBridge:', pendingIncomingBridge);
     setConnection(call);
     
     if (pendingOutbound) {
@@ -192,16 +219,19 @@ export default function App() {
       call.accept();
       setCallState('IN_CALL');
     } else {
+      console.log('[VOIP] No pending call, rejecting');
       call.reject();
       return;
     }
     
     call.on('accept', () => {
+      console.log('[VOIP] Call accepted');
       setCallState('IN_CALL');
       startSilenceMonitor(call);
     });
     
     call.on('disconnect', () => {
+      console.log('[VOIP] Call disconnected');
       setCallState('IDLE');
       setConnection(null);
       stopSilenceMonitor();
@@ -209,6 +239,7 @@ export default function App() {
     });
     
     call.on('cancel', () => {
+      console.log('[VOIP] Call cancelled');
       setPendingOutbound(false);
       setPendingIncomingBridge(false);
       setCallState('IDLE');
@@ -218,32 +249,38 @@ export default function App() {
   };
 
   const startCall = async (number) => {
-    if (!initialized) {
-      alert('Please click "Connect" first to enable audio');
-      return;
-    }
     if (callState !== 'IDLE') {
       alert('System is busy');
       return;
     }
+    try {
+      await ensureDevice();
+    } catch (e) {
+      console.error('[VOIP] Device init failed:', e);
+      alert('Microphone access is required for calls. Please allow permission and try again.');
+      return;
+    }
+    
     setPendingOutbound(true);
     setCallState('RINGING_OUT');
     ws.current?.send(JSON.stringify({ action: 'start_outbound_call', to: number }));
     
-    setTimeout(() => {
-      setPendingOutbound(prev => {
-        if (prev) {
-          alert('Call initiation timeout');
-          setCallState('IDLE');
-          return false;
-        }
-        return prev;
-      });
-    }, 10000);
+    outboundTimeout.current = setTimeout(() => {
+      console.log('[VOIP] Outbound bridge timeout, resetting state');
+      setPendingOutbound(false);
+      setCallState('IDLE');
+      ws.current?.send(JSON.stringify({ action: 'hangup' }));
+    }, 20000);
   };
 
-  const acceptIncoming = () => {
+  const acceptIncoming = async () => {
     if (!incomingCall) return;
+    try {
+      await ensureDevice();
+    } catch (e) {
+      alert('Microphone access required');
+      return;
+    }
     setPendingIncomingBridge(true);
     setIncomingCall(null);
     ws.current?.send(JSON.stringify({
@@ -272,6 +309,10 @@ export default function App() {
     setPendingOutbound(false);
     setPendingIncomingBridge(false);
     stopSilenceMonitor();
+    if (outboundTimeout.current) {
+      clearTimeout(outboundTimeout.current);
+      outboundTimeout.current = null;
+    }
   };
 
   const startSilenceMonitor = (call) => {
@@ -322,37 +363,19 @@ export default function App() {
     }
   };
 
-  if (!initialized) {
-    return (
-      <div className="max-w-md mx-auto min-h-screen bg-gray-900 text-white flex flex-col items-center justify-center p-8">
-        <div className="w-20 h-20 rounded-full bg-blue-600 flex items-center justify-center mb-6">
-          <Mic size={40} />
-        </div>
-        <h1 className="text-2xl font-bold mb-2">Personal VOIP</h1>
-        <p className="text-gray-400 text-center mb-8">
-          Click below to connect and enable microphone access for calls.
-        </p>
-        <button
-          onClick={initializeDevice}
-          className="w-full p-4 rounded-xl bg-blue-600 hover:bg-blue-700 active:bg-blue-800 transition-colors font-semibold text-lg"
-        >
-          Connect & Enable Audio
-        </button>
-        <p className="text-xs text-gray-600 mt-4">
-          Requires microphone permission
-        </p>
-      </div>
-    );
-  }
-
   return (
     <div className="max-w-md mx-auto min-h-screen bg-gray-900 text-white flex flex-col">
       <div className="p-4 border-b border-gray-800 flex justify-between items-center">
         <h1 className="text-lg font-bold">VOIP</h1>
         <div className="flex items-center gap-2">
-          <div className={`w-3 h-3 rounded-full ${
-            systemState.browser_connected ? 'bg-green-500' : 'bg-red-500'
-          }`} />
+          <button
+            onClick={resetServerState}
+            className="p-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-400"
+            title="Reset stuck state"
+          >
+            <RotateCcw size={16} />
+          </button>
+          <div className={`w-3 h-3 rounded-full ${systemState.browser_connected ? 'bg-green-500' : 'bg-red-500'}`} />
           <span className="text-xs text-gray-500">
             {systemState.browser_connected ? 'Online' : 'Offline'}
           </span>
@@ -387,27 +410,21 @@ export default function App() {
       <div className="flex border-t border-gray-800">
         <button
           onClick={() => setActiveTab('dialer')}
-          className={`flex-1 p-3 flex flex-col items-center gap-1 ${
-            activeTab === 'dialer' ? 'text-blue-400' : 'text-gray-500'
-          }`}
+          className={`flex-1 p-3 flex flex-col items-center gap-1 ${activeTab === 'dialer' ? 'text-blue-400' : 'text-gray-500'}`}
         >
           <Phone size={20} />
           <span className="text-xs">Dialer</span>
         </button>
         <button
           onClick={() => setActiveTab('sms')}
-          className={`flex-1 p-3 flex flex-col items-center gap-1 ${
-            activeTab === 'sms' ? 'text-blue-400' : 'text-gray-500'
-          }`}
+          className={`flex-1 p-3 flex flex-col items-center gap-1 ${activeTab === 'sms' ? 'text-blue-400' : 'text-gray-500'}`}
         >
           <MessageSquare size={20} />
           <span className="text-xs">SMS</span>
         </button>
         <button
           onClick={() => setActiveTab('logs')}
-          className={`flex-1 p-3 flex flex-col items-center gap-1 ${
-            activeTab === 'logs' ? 'text-blue-400' : 'text-gray-500'
-          }`}
+          className={`flex-1 p-3 flex flex-col items-center gap-1 ${activeTab === 'logs' ? 'text-blue-400' : 'text-gray-500'}`}
         >
           <History size={20} />
           <span className="text-xs">Logs</span>
